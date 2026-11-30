@@ -1,0 +1,6 @@
+Nov 30 09:00:00 labvm sshd[1001]: Accepted publickey for aricc from 192.168.1.10 port 51022 ssh2: ED25519 SHA256:abc
+Nov 30 09:40:00 labvm sshd[1002]: Failed password for aricc from 192.168.1.20 port 51100 ssh2
+Nov 30 09:40:08 labvm sshd[1002]: Failed password for aricc from 192.168.1.20 port 51100 ssh2
+Nov 30 09:40:14 labvm sshd[1002]: Accepted password for aricc from 192.168.1.20 port 51100 ssh2
+Nov 30 11:40:14 labvm sshd[1003]: Accepted publickey for aricc from 192.168.1.10 port 51300 ssh2: ED25519 SHA256:abc
+Nov 30 11:45:14 labvm sshd[1004]: Received disconnect from 192.168.1.10 port 51300:11: disconnected by user
