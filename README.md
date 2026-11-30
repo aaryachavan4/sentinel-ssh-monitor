@@ -2,7 +2,9 @@
 
 A small Linux security monitoring tool written in Python. It reads SSH authentication logs (`/var/log/auth.log`), finds IPs making repeated failed login attempts in a short time window, and raises alerts with log evidence.
 
-It's built to solve one problem properly: **spotting SSH password-guessing attacks and flagging the ones that succeeded.**
+It's built to solve one problem properly: **spotting SSH password-guessing attacks and flagging the ones that succeeded.** It runs in two modes: scanning a log after the fact, or **live**, watching a server and alerting within seconds of an attack.
+
+It was tested end-to-end in a home lab: an Ubuntu VM ran SSH and Sentinel, and the host machine ran a simulated brute-force attack against it. See **[docs/LAB_SETUP.md](docs/LAB_SETUP.md)**.
 
 ## How it works
 
@@ -17,7 +19,7 @@ flowchart LR
     E --> G[Text report / JSON]
 ```
 
-1. **Parse.** Each sshd line is matched against `Failed password/publickey ...` and `Accepted ...` patterns. Both classic syslog timestamps (`Nov 30 18:01:02`) and ISO timestamps (newer Ubuntu/Debian) work.
+1. **Parse.** Each sshd line is matched against `Failed password/publickey ...` and `Accepted ...` patterns. It handles classic syslog timestamps (`Nov 30 18:01:02`), ISO timestamps (newer Ubuntu/Debian and journald), and the `sshd-session` process name used by OpenSSH 9.8+.
 2. **Group by IP.** Failures are sorted by time per source IP.
 3. **Sliding window.** If an IP has **≥ 5 failures within 60 seconds** (both configurable), that burst becomes one alert.
 4. **Escalate.** If the same IP later logs in successfully, the alert becomes **HIGH**, meaning the password may have been guessed.
@@ -39,7 +41,26 @@ python3 sentinel.py samples/auth_attack.log --threshold 3 --window 30
 
 # machine-readable output
 python3 sentinel.py samples/auth_attack.log --json
+
+# LIVE: watch the server and alert as attacks happen
+sudo python3 sentinel.py --follow --alert-log alerts.jsonl
+
+# LIVE on systems without auth.log (journald only, e.g. Debian 12)
+sudo python3 sentinel.py --follow --journal
 ```
+
+Live mode works like `tail -F`. It survives log rotation, alerts once per attack burst, and re-alerts if a burst escalates to HIGH.
+
+### Simulating an attack (your own lab only)
+
+`attack_sim.py` runs on another machine and fires a burst of failed SSH password logins at your lab VM, optionally followed by a real login:
+
+```bash
+pip3 install paramiko
+python3 attack_sim.py <vm-ip> --success-user <vm-user>
+```
+
+It refuses any target outside private/lab IP ranges.
 
 The exit code is `1` when alerts fire and `0` when the log is clean, so it can be dropped into cron or a script.
 
@@ -71,7 +92,7 @@ Sentinel: scanned 24 SSH events (22 failed logins)
 python3 -m unittest discover -s tests -v
 ```
 
-13 unit tests cover parsing (failed, invalid-user, accepted and ISO lines, plus ignoring unrelated lines), the threshold and window edges, per-IP separation, HIGH escalation, one alert per burst, and both sample logs.
+14 unit tests cover parsing (failed, invalid-user, accepted, ISO and `sshd-session` lines, plus ignoring unrelated lines), the threshold and window edges, per-IP separation, HIGH escalation, one alert per burst, and both sample logs.
 
 | Scenario | Sample | Expected | Result |
 |---|---|---|---|
@@ -79,6 +100,7 @@ python3 -m unittest discover -s tests -v
 | Fast attacker: 12 failures in 27s, rotating usernames | `auth_attack.log` | MEDIUM alert | ✅ Detected |
 | Attacker guesses password after 6 failures | `auth_attack.log` | HIGH alert | ✅ Detected and escalated |
 | Slow attacker: 4 failures, 5 min apart | `auth_attack.log` | Missed (below threshold) | ⚠️ Not detected (known limitation) |
+| **Live:** `attack_sim.py` fires 6 failed logins at a real Ubuntu sshd, then logs in | live `--follow` | MEDIUM, then HIGH | ✅ Alerted on 5th failure, escalated to HIGH on login |
 
 Sample logs use documentation-reserved IP ranges (RFC 5737), not real addresses.
 
@@ -86,22 +108,26 @@ Sample logs use documentation-reserved IP ranges (RFC 5737), not real addresses.
 
 - **Slow / low-and-slow attacks** that stay under the threshold aren't caught (see the test table).
 - **Distributed attacks** from many IPs, each failing only a few times, aren't correlated.
-- **Batch mode only.** It scans a file once instead of tailing it live.
+- **IP-based only.** Many users behind one NAT look like a single IP, and an attacker rotating IPs looks like many small ones.
 - Syslog timestamps have no year, so a log that crosses New Year needs `--year` handled manually.
 - It only detects. It doesn't block IPs (that's what tools like fail2ban do).
 
 ## Roadmap
 
-- [ ] Live mode (`--follow`) that tails the log in real time
+- [x] Live mode (`--follow`) that tails the log in real time
+- [x] Read from `journalctl` on systemd-only systems
+- [x] Tested against a real sshd in a VM lab
 - [ ] Per-username rule to catch distributed attacks on one account
 - [ ] Longer second window for slow attacks
-- [ ] Read from `journalctl` on systemd-only systems
+- [ ] Run as a systemd service; send alerts to email/Discord
 - [ ] Optional blocking via `ufw` / `iptables`
 
 ## Project structure
 
 ```
-sentinel.py              # parser, detection rule, CLI
+sentinel.py              # parser, detection rule, live monitor, CLI
+attack_sim.py            # lab-only brute-force simulator (run from host)
+docs/LAB_SETUP.md        # VM lab setup and end-to-end test
 samples/auth_normal.log  # benign activity
 samples/auth_attack.log  # three attack scenarios
 tests/test_sentinel.py   # unit tests

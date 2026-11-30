@@ -13,17 +13,22 @@ Detection rule (v1):
 
 import argparse
 import json
+import os
 import re
+import subprocess
 import sys
+import time
 from dataclasses import dataclass, field, asdict
 from datetime import datetime
 
 # --- Log line patterns -------------------------------------------------------
 
+# OpenSSH 9.8+ (Ubuntu 24.10+, Debian 13) logs as "sshd-session[123]" instead of "sshd[123]"
+SSHD = r"sshd(?:-session)?\[\d+\]:"
 # Classic syslog timestamp:  "Nov 30 18:01:02 host sshd[123]: ..."
-SYSLOG_TS = re.compile(r"^(?P<ts>[A-Z][a-z]{2}\s+\d{1,2} \d{2}:\d{2}:\d{2})\s+\S+\s+sshd\[\d+\]:\s+(?P<msg>.*)$")
-# ISO timestamp (newer Ubuntu/Debian): "2026-11-30T18:01:02.123456+01:00 host sshd[123]: ..."
-ISO_TS = re.compile(r"^(?P<ts>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})\S*\s+\S+\s+sshd\[\d+\]:\s+(?P<msg>.*)$")
+SYSLOG_TS = re.compile(r"^(?P<ts>[A-Z][a-z]{2}\s+\d{1,2} \d{2}:\d{2}:\d{2})\s+\S+\s+" + SSHD + r"\s+(?P<msg>.*)$")
+# ISO timestamp (rsyslog / journalctl -o short-iso): "2026-11-30T18:01:02.123456+01:00 host sshd[123]: ..."
+ISO_TS = re.compile(r"^(?P<ts>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})\S*\s+\S+\s+" + SSHD + r"\s+(?P<msg>.*)$")
 
 # "Failed password for root from 1.2.3.4 port 22 ssh2"
 # "Failed password for invalid user admin from 1.2.3.4 port 22 ssh2"
@@ -125,13 +130,14 @@ def detect(events, threshold: int = 5, window: int = 60):
 
 # --- Output ------------------------------------------------------------------
 
-def print_report(alerts, events, max_evidence: int = 3):
-    fails = sum(e.kind == "failed" for e in events)
-    print(f"Sentinel: scanned {len(events)} SSH events ({fails} failed logins)")
-    if not alerts:
-        print("No suspicious activity detected.")
-        return
-    print(f"{len(alerts)} alert(s):\n")
+def print_report(alerts, events, max_evidence: int = 3, header: bool = True):
+    if header:
+        fails = sum(e.kind == "failed" for e in events)
+        print(f"Sentinel: scanned {len(events)} SSH events ({fails} failed logins)")
+        if not alerts:
+            print("No suspicious activity detected.")
+            return
+        print(f"{len(alerts)} alert(s):\n")
     for a in alerts:
         print(f"[{a.severity}] Brute-force suspected from {a.ip}")
         print(f"  Failed logins : {a.failures} in <= {a.window_seconds}s")
@@ -144,7 +150,62 @@ def print_report(alerts, events, max_evidence: int = 3):
             print(f"    {line}")
         if len(a.evidence) > max_evidence:
             print(f"    ... ({len(a.evidence) - max_evidence} more)")
-        print()
+        print(flush=True)
+
+
+# --- Live monitoring ---------------------------------------------------------
+
+def follow_file(path):
+    """Like `tail -F`: yield new lines as they're written; survives log rotation."""
+    f = open(path, encoding="utf-8", errors="replace")
+    f.seek(0, os.SEEK_END)                      # only watch new activity
+    inode = os.fstat(f.fileno()).st_ino
+    while True:
+        line = f.readline()
+        if line:
+            yield line
+            continue
+        time.sleep(0.5)
+        try:
+            if os.stat(path).st_ino != inode:   # logrotate replaced the file
+                f.close()
+                f = open(path, encoding="utf-8", errors="replace")
+                inode = os.fstat(f.fileno()).st_ino
+        except FileNotFoundError:
+            pass
+
+
+def follow_journal():
+    """Stream sshd lines from the systemd journal (for systems without auth.log)."""
+    cmd = ["journalctl", "-f", "-n", "0", "-o", "short-iso", "-t", "sshd", "-t", "sshd-session"]
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True, errors="replace")
+    yield from proc.stdout
+
+
+def monitor(lines, threshold, window, year, alert_log=None, keep_seconds=3600):
+    """Feed lines in as they arrive; print each new alert once (and again if it escalates)."""
+    events, reported = [], set()
+    print(f"Sentinel live: watching for >= {threshold} failed SSH logins within {window}s ... (Ctrl+C to stop)",
+          flush=True)
+    for line in lines:
+        e = parse_line(line, year)
+        if not e:
+            continue
+        events.append(e)
+        # forget old events so memory doesn't grow forever
+        cutoff = e.time.timestamp() - keep_seconds
+        events = [x for x in events if x.time.timestamp() >= cutoff]
+        for a in detect(events, threshold, window):
+            key = (a.ip, a.first_seen, a.severity)
+            if key in reported:
+                continue
+            reported.add(key)
+            stamp = datetime.now().strftime("%H:%M:%S")
+            print(f"\n[{stamp}] ALERT", flush=True)
+            print_report([a], [], max_evidence=3, header=False)
+            if alert_log:
+                with open(alert_log, "a") as out:
+                    out.write(json.dumps(asdict(a)) + "\n")
 
 
 def main(argv=None):
@@ -154,15 +215,37 @@ def main(argv=None):
     p.add_argument("-w", "--window", type=int, default=60, help="time window in seconds (default: 60)")
     p.add_argument("--year", type=int, default=datetime.now().year, help="year for syslog timestamps (default: current)")
     p.add_argument("--json", action="store_true", help="output alerts as JSON")
+    p.add_argument("-f", "--follow", action="store_true", help="live mode: keep watching the log for new attacks")
+    p.add_argument("--journal", action="store_true", help="read from the systemd journal instead of a log file")
+    p.add_argument("--alert-log", metavar="FILE", help="live mode: also append alerts as JSON lines to FILE")
     args = p.parse_args(argv)
 
+    if args.follow:
+        try:
+            src = follow_journal() if args.journal else follow_file(args.logfile)
+            monitor(src, args.threshold, args.window, args.year, args.alert_log)
+        except PermissionError:
+            sys.exit(f"Permission denied reading {args.logfile} - try running with sudo.")
+        except FileNotFoundError:
+            sys.exit(f"Log file not found: {args.logfile} - if this system has no auth.log, use --journal")
+        except KeyboardInterrupt:
+            print("\nSentinel stopped.")
+        return 0
+
     try:
-        with open(args.logfile, encoding="utf-8", errors="replace") as f:
-            events = parse_log(f, args.year)
+        if args.journal:
+            out = subprocess.run(["journalctl", "--no-pager", "-o", "short-iso", "-t", "sshd", "-t", "sshd-session"],
+                                 capture_output=True, text=True, errors="replace", check=True).stdout
+            events = parse_log(out.splitlines(), args.year)
+        else:
+            with open(args.logfile, encoding="utf-8", errors="replace") as f:
+                events = parse_log(f, args.year)
     except PermissionError:
         sys.exit(f"Permission denied reading {args.logfile} - try running with sudo.")
     except FileNotFoundError:
-        sys.exit(f"Log file not found: {args.logfile}")
+        sys.exit(f"Log file not found: {args.logfile} - if this system has no auth.log, use --journal")
+    except subprocess.CalledProcessError as err:
+        sys.exit(f"journalctl failed: {err.stderr.strip()}")
 
     alerts = detect(events, args.threshold, args.window)
     if args.json:

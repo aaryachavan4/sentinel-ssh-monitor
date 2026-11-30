@@ -36,6 +36,12 @@ class ParseTests(unittest.TestCase):
             "2026-11-30T10:00:01.123456+01:00 host sshd[1]: Failed password for root from 1.2.3.4 port 22 ssh2", 2026)
         self.assertEqual(e.time.hour, 10)
 
+    def test_sshd_session_format(self):
+        # OpenSSH 9.8+ (newer Ubuntu/Debian) logs from "sshd-session" instead of "sshd"
+        e = sentinel.parse_line(
+            "Nov 30 10:00:01 vm sshd-session[42]: Failed password for root from 1.2.3.4 port 22 ssh2", 2026)
+        self.assertEqual(e.ip, "1.2.3.4")
+
     def test_ignores_unrelated_lines(self):
         self.assertIsNone(sentinel.parse_line("Nov 30 10:00:01 host CRON[5]: session opened", 2026))
         self.assertIsNone(sentinel.parse_line("Nov 30 10:00:01 host sshd[1]: Invalid user x from 1.2.3.4 port 22", 2026))
