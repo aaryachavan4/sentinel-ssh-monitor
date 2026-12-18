@@ -1,6 +1,6 @@
 # Sentinel: SSH Brute-Force Detector
 
-A small Linux security monitoring tool written in Python. It reads SSH authentication logs (`/var/log/auth.log`), finds IPs making repeated failed login attempts in a short time window, and raises alerts with log evidence.
+A small Linux security monitoring tool for Ubuntu servers, written in Python and Bash. It reads SSH authentication logs (`/var/log/auth.log`), finds IPs making repeated failed login attempts in a short time window, and raises alerts with log evidence.
 
 It's built to solve one problem properly: **spotting SSH password-guessing attacks and flagging the ones that succeeded.** It runs in two modes: scanning a log after the fact, or **live**, watching a server and alerting within seconds of an attack.
 
@@ -64,6 +64,28 @@ It refuses any target outside private/lab IP ranges.
 
 The exit code is `1` when alerts fire and `0` when the log is clean, so it can be dropped into cron or a script.
 
+## Bash tools (server administration)
+
+Alongside the Python detector, `scripts/` has Bash tools for running and looking after the server itself.
+
+| Script | What it does |
+|---|---|
+| `scripts/ssh_report.sh` | Fast SSH triage with `awk`: failed logins per IP, top usernames tried, successful logins, and a warning when an IP that failed also logged in. Flags IPs over a threshold. Reads `auth.log`, rotated `.gz` logs or journald. |
+| `scripts/server_check.sh` | Health and hardening check: SSH service status, effective `sshd` config (root login, password auth, MaxAuthTries), `ufw` rules, IP/gateway/DNS/internet connectivity, listening ports, failed systemd units, disk and memory. Prints PASS / WARN / FAIL with a fix hint for each. |
+| `deploy/install.sh` | Deploys to `/opt/sentinel`, installs Sentinel as a hardened **systemd service** (live monitoring), and adds a daily cron report. `--remove` uninstalls. |
+
+```bash
+sudo scripts/ssh_report.sh                  # report from /var/log/auth.log (falls back to journald)
+scripts/ssh_report.sh -f samples/auth_attack.log -t 5 -n 5
+sudo scripts/ssh_report.sh -q               # prints only if an IP is flagged (cron-friendly)
+
+sudo scripts/server_check.sh                # full health / hardening / connectivity check
+sudo deploy/install.sh                      # run Sentinel as a service
+sudo journalctl -u sentinel -f              # watch the service
+```
+
+`ssh_report.sh` exits `1` when it flags something; `server_check.sh` exits with the number of failed checks.
+
 ## Example output
 
 ```
@@ -89,8 +111,11 @@ Sentinel: scanned 24 SSH events (22 failed logins)
 ## Testing
 
 ```bash
-python3 -m unittest discover -s tests -v
+python3 -m unittest discover -s tests -v   # Python detector
+bash tests/test_scripts.sh                  # Bash tools
 ```
+
+`tests/test_scripts.sh` has 20 checks for the Bash tools: counts and flags on both sample logs, quiet mode and exit codes, ISO / `sshd-session` lines, rsyslog `message repeated N times`, IPv6, empty usernames, and rotated `.gz` logs.
 
 14 unit tests cover parsing (failed, invalid-user, accepted, ISO and `sshd-session` lines, plus ignoring unrelated lines), the threshold and window edges, per-IP separation, HIGH escalation, one alert per burst, and both sample logs.
 
@@ -119,7 +144,8 @@ Sample logs use documentation-reserved IP ranges (RFC 5737), not real addresses.
 - [x] Tested against a real sshd in a VM lab
 - [ ] Per-username rule to catch distributed attacks on one account
 - [ ] Longer second window for slow attacks
-- [ ] Run as a systemd service; send alerts to email/Discord
+- [x] Run as a systemd service (`deploy/install.sh`)
+- [ ] Send alerts to email/Discord
 - [ ] Optional blocking via `ufw` / `iptables`
 
 ## Project structure
@@ -130,5 +156,10 @@ attack_sim.py            # lab-only brute-force simulator (run from host)
 docs/LAB_SETUP.md        # VM lab setup and end-to-end test
 samples/auth_normal.log  # benign activity
 samples/auth_attack.log  # three attack scenarios
-tests/test_sentinel.py   # unit tests
+scripts/ssh_report.sh    # Bash: SSH login report / triage
+scripts/server_check.sh  # Bash: server health, SSH hardening, connectivity checks
+deploy/install.sh        # Bash: install as systemd service + daily cron report
+deploy/sentinel.service  # systemd unit
+tests/test_sentinel.py   # unit tests (Python)
+tests/test_scripts.sh    # tests for the Bash tools
 ```

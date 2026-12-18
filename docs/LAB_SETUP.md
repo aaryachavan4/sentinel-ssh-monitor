@@ -93,6 +93,25 @@ Every alert is also appended to `alerts.jsonl` as one JSON object per line, read
 
 Log in normally a few times and mistype your password once or twice. Sentinel should stay silent.
 
+## 6. Harden, check and run as a service
+
+Lock SSH down a bit and turn on the firewall (keep `PasswordAuthentication yes` while you test the attack):
+
+```bash
+echo -e "PermitRootLogin no\nMaxAuthTries 3" | sudo tee /etc/ssh/sshd_config.d/10-hardening.conf
+sudo sshd -t && sudo systemctl restart ssh
+sudo ufw allow OpenSSH && sudo ufw enable
+```
+
+Run the health check, then install Sentinel as a service:
+
+```bash
+sudo scripts/server_check.sh       # fix anything marked FAIL
+sudo deploy/install.sh             # systemd service + daily cron report
+sudo journalctl -u sentinel -f     # re-run attack_sim.py from the Mac and watch alerts arrive
+sudo scripts/ssh_report.sh         # summary of everything the attack left in the logs
+```
+
 ## Troubleshooting
 
 | Problem | Fix |
@@ -100,4 +119,5 @@ Log in normally a few times and mistype your password once or twice. Sentinel sh
 | `Permission denied` reading the log | Run Sentinel with `sudo` |
 | `Log file not found: /var/log/auth.log` | The system uses journald only; add `--journal` |
 | Attack script: `Unable to connect to port 22` | VM is off, SSH isn't running (`sudo systemctl status ssh`), or wrong IP |
+| `server_check.sh`: no gateway / no internet | Check the VM's network mode in UTM (Shared Network), then `ip route` and `ping` the gateway |
 | Attack runs but no alert | Check `passwordauthentication yes`; check `sudo tail -f /var/log/auth.log` shows the failures |

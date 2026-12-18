@@ -1,0 +1,19 @@
+[Unit]
+Description=Sentinel live SSH brute-force monitor
+After=network.target ssh.service
+
+[Service]
+Type=simple
+# install.sh replaces @SOURCE@ with "--journal" on systems without /var/log/auth.log
+ExecStart=/usr/bin/python3 /opt/sentinel/sentinel.py --follow @SOURCE@ --alert-log /var/log/sentinel/alerts.jsonl
+Restart=on-failure
+RestartSec=5
+# Basic hardening: read-only system, only the alert directory is writable
+ProtectSystem=strict
+ReadWritePaths=/var/log/sentinel
+ProtectHome=true
+PrivateTmp=true
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
